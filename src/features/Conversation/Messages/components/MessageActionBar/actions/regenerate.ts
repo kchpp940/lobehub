@@ -9,9 +9,13 @@ export const regenerateAction = defineAction({
   key: 'regenerate',
   useBuild: (ctx) => {
     const { t } = useTranslation('common');
-    const isRegenerating = useConversationStore(
-      messageStateSelectors.isMessageRegenerating(ctx.id),
+
+    const targetMessageId = ctx.role === 'user' ? ctx.id : ctx.data.parentId;
+
+    const isRegenerating = useConversationStore((s) =>
+      targetMessageId ? messageStateSelectors.isMessageProcessing(targetMessageId)(s) : false,
     );
+
     const [regenerateUserMessage, regenerateAssistantMessage, deleteMessage] = useConversationStore(
       (s) => [s.regenerateUserMessage, s.regenerateAssistantMessage, s.deleteMessage],
     );
@@ -38,6 +42,7 @@ export const regenerateAction = defineAction({
         ctx.id,
         ctx.role,
         ctx.data.error,
+        ctx.data.parentId,
         isRegenerating,
         regenerateUserMessage,
         regenerateAssistantMessage,

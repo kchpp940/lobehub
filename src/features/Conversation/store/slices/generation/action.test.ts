@@ -1023,5 +1023,277 @@ describe('Generation Actions', () => {
       // Should not create operation if already regenerating
       expect(mockStartOperation).not.toHaveBeenCalled();
     });
+
+    it('should not repeat start operation during onBeforeRegenerate async period', async () => {
+      // This test verifies the fix for race condition:
+      // When onBeforeRegenerate is async, startOperation should be called BEFORE
+      // the await, so that subsequent calls will see isMessageProcessing = true
+
+      const { useChatStore } = await import('@/store/chat');
+
+      let onBeforeRegenerateCalled = false;
+      let secondCallHappened = false;
+
+      const onBeforeRegenerate = vi.fn().mockImplementation(async () => {
+        onBeforeRegenerateCalled = true;
+
+        // Simulate another regenerateUserMessage call during the async wait
+        // This should NOT create a new operation because startOperation is called
+        // before the await
+        if (!secondCallHappened) {
+          secondCallHappened = true;
+          await store.getState().regenerateUserMessage('msg-1');
+        }
+
+        return true;
+      });
+
+      const context: ConversationContext = {
+        agentId: 'session-1',
+        topicId: null,
+        threadId: null,
+      };
+
+      const store = createStore({
+        context,
+        hooks: { onBeforeRegenerate } as Partial<ConversationHooks>,
+      });
+
+      // Set displayMessages and dbMessages
+      act(() => {
+        store.setState({
+          displayMessages: [{ id: 'msg-1', role: 'user', content: 'Hello' }],
+          dbMessages: [{ id: 'msg-1', role: 'user', content: 'Hello' }],
+        } as any);
+      });
+
+      // Track startOperation calls
+      const startOperationCalls: any[] = [];
+      vi.mocked(useChatStore.getState).mockReturnValue({
+        messagesMap: {},
+        operations: {},
+        operationsByMessage: {},
+        startOperation: vi.fn().mockImplementation((...args) => {
+          startOperationCalls.push(args);
+          return { operationId: `op-${startOperationCalls.length}` };
+        }),
+        completeOperation: mockCompleteOperation,
+        failOperation: mockFailOperation,
+        internal_execAgentRuntime: mockInternalExecAgentRuntime,
+        isGatewayModeEnabled: mockIsGatewayModeEnabled,
+        switchMessageBranch: mockSwitchMessageBranch,
+      } as any);
+
+      await act(async () => {
+        await store.getState().regenerateUserMessage('msg-1');
+      });
+
+      // Verify onBeforeRegenerate was called
+      expect(onBeforeRegenerate).toHaveBeenCalled();
+
+      // CRITICAL: startOperation should be called ONLY ONCE
+      // The second call during onBeforeRegenerate should see isMessageProcessing = true
+      // and return early without creating a new operation
+      expect(startOperationCalls.length).toBe(1);
+    });
+
+    it('should complete operation if onBeforeRegenerate returns false', async () => {
+      // This test verifies that when onBeforeRegenerate returns false,
+      // the operation that was created BEFORE the await is properly completed
+
+      const { useChatStore } = await import('@/store/chat');
+
+      const onBeforeRegenerate = vi.fn().mockResolvedValue(false);
+
+      const context: ConversationContext = {
+        agentId: 'session-1',
+        topicId: null,
+        threadId: null,
+      };
+
+      const store = createStore({
+        context,
+        hooks: { onBeforeRegenerate } as Partial<ConversationHooks>,
+      });
+
+      // Set displayMessages
+      act(() => {
+        store.setState({
+          displayMessages: [{ id: 'msg-1', role: 'user', content: 'Hello' }],
+        } as any);
+      });
+
+      vi.mocked(useChatStore.getState).mockReturnValue({
+        messagesMap: {},
+        operations: {},
+        operationsByMessage: {},
+        startOperation: mockStartOperation,
+        completeOperation: mockCompleteOperation,
+        failOperation: mockFailOperation,
+        internal_execAgentRuntime: mockInternalExecAgentRuntime,
+        isGatewayModeEnabled: mockIsGatewayModeEnabled,
+        switchMessageBranch: mockSwitchMessageBranch,
+      } as any);
+
+      await act(async () => {
+        await store.getState().regenerateUserMessage('msg-1');
+      });
+
+      // Should have created an operation
+      expect(mockStartOperation).toHaveBeenCalled();
+
+      // Should have completed the operation since onBeforeRegenerate returned false
+      expect(mockCompleteOperation).toHaveBeenCalledWith('test-op-id');
+
+      // Should NOT have called internal_execAgentRuntime
+      expect(mockInternalExecAgentRuntime).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('regenerateAssistantMessage', () => {
+    it('should check parent user message processing state to prevent duplicate requests', async () => {
+      // This test verifies that when regenerating an assistant message,
+      // it delegates to regenerateUserMessage with the parent user message ID,
+      // and the check is based on the parent message's processing state
+
+      const { useChatStore } = await import('@/store/chat');
+
+      const context: ConversationContext = {
+        agentId: 'session-1',
+        topicId: null,
+        threadId: null,
+      };
+
+      const store = createStore({ context });
+
+      // Set displayMessages with user message and assistant message
+      // user-msg-1 is the parent of assistant-msg-1
+      act(() => {
+        store.setState({
+          displayMessages: [
+            { id: 'user-msg-1', role: 'user', content: 'Hello' },
+            { id: 'assistant-msg-1', role: 'assistant', content: 'Hi', parentId: 'user-msg-1' },
+          ],
+          dbMessages: [
+            { id: 'user-msg-1', role: 'user', content: 'Hello' },
+            { id: 'assistant-msg-1', role: 'assistant', content: 'Hi', parentId: 'user-msg-1' },
+          ],
+        } as any);
+      });
+
+      // Track startOperation calls with their messageId
+      const startOperationCalls: { messageId: string; type: string }[] = [];
+      vi.mocked(useChatStore.getState).mockReturnValue({
+        messagesMap: {},
+        operations: {},
+        operationsByMessage: {},
+        startOperation: vi.fn().mockImplementation((params: any) => {
+          startOperationCalls.push({
+            messageId: params.context?.messageId,
+            type: params.type,
+          });
+          return { operationId: `op-${startOperationCalls.length}` };
+        }),
+        completeOperation: mockCompleteOperation,
+        failOperation: mockFailOperation,
+        internal_execAgentRuntime: mockInternalExecAgentRuntime,
+        isGatewayModeEnabled: mockIsGatewayModeEnabled,
+        switchMessageBranch: mockSwitchMessageBranch,
+      } as any);
+
+      await act(async () => {
+        await store.getState().regenerateAssistantMessage('assistant-msg-1');
+      });
+
+      // Verify startOperation was called
+      expect(startOperationCalls.length).toBe(1);
+
+      // CRITICAL: The operation should be associated with the PARENT user message ID (user-msg-1),
+      // NOT the assistant message ID (assistant-msg-1)
+      // This ensures that isMessageProcessing check works correctly
+      expect(startOperationCalls[0].messageId).toBe('user-msg-1');
+      expect(startOperationCalls[0].type).toBe('regenerate');
+    });
+
+    it('should not regenerate if parent user message is already processing', async () => {
+      // This test verifies that when the parent user message is already processing,
+      // regenerateAssistantMessage will not create a new operation
+
+      const { useChatStore } = await import('@/store/chat');
+
+      // Mock operation system to indicate parent user message is already processing
+      vi.mocked(useChatStore.getState).mockReturnValue({
+        messagesMap: {},
+        operations: {
+          'op-existing': {
+            id: 'op-existing',
+            type: 'regenerate',
+            status: 'running',
+            context: { messageId: 'user-msg-1' },
+          },
+        },
+        operationsByMessage: { 'user-msg-1': ['op-existing'] },
+        startOperation: mockStartOperation,
+      } as any);
+
+      const context: ConversationContext = {
+        agentId: 'session-1',
+        topicId: null,
+        threadId: null,
+      };
+
+      const store = createStore({ context });
+
+      // Set displayMessages with user message and assistant message
+      act(() => {
+        store.setState({
+          displayMessages: [
+            { id: 'user-msg-1', role: 'user', content: 'Hello' },
+            { id: 'assistant-msg-1', role: 'assistant', content: 'Hi', parentId: 'user-msg-1' },
+          ],
+        } as any);
+      });
+
+      await act(async () => {
+        await store.getState().regenerateAssistantMessage('assistant-msg-1');
+      });
+
+      // Should NOT create a new operation if parent user message is already processing
+      expect(mockStartOperation).not.toHaveBeenCalled();
+    });
+
+    it('should not proceed if assistant message has no parentId', async () => {
+      const { useChatStore } = await import('@/store/chat');
+      vi.mocked(useChatStore.getState).mockReturnValue({
+        messagesMap: {},
+        operations: {},
+        operationsByMessage: {},
+        startOperation: mockStartOperation,
+      } as any);
+
+      const context: ConversationContext = {
+        agentId: 'session-1',
+        topicId: null,
+        threadId: null,
+      };
+
+      const store = createStore({ context });
+
+      // Set displayMessages with assistant message that has no parentId
+      act(() => {
+        store.setState({
+          displayMessages: [
+            { id: 'assistant-msg-1', role: 'assistant', content: 'Hi' }, // no parentId
+          ],
+        } as any);
+      });
+
+      await act(async () => {
+        await store.getState().regenerateAssistantMessage('assistant-msg-1');
+      });
+
+      // Should not proceed - no operation created
+      expect(mockStartOperation).not.toHaveBeenCalled();
+    });
   });
 });

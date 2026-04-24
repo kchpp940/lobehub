@@ -319,29 +319,39 @@ export const generationSlice: StateCreator<
     const isRegenerating = operationSelectors.isMessageProcessing(messageId)(chatStore);
     if (isRegenerating) return;
 
-    // Find the message in current conversation messages
-    const currentIndex = displayMessages.findIndex((c) => c.id === messageId);
-    const item = displayMessages[currentIndex];
-    if (!item) return;
-    const initialContext = buildRetryInitialContext(item.editorData);
-
-    // Get context messages up to and including the target message
-    const contextMessages = displayMessages.slice(0, currentIndex + 1);
-    if (contextMessages.length <= 0) return;
-
-    // ===== Hook: onBeforeRegenerate =====
-    if (hooks.onBeforeRegenerate) {
-      const shouldProceed = await hooks.onBeforeRegenerate(messageId);
-      if (shouldProceed === false) return;
-    }
-
-    // Create regenerate operation with context
+    // Create regenerate operation FIRST to prevent race conditions
+    // This ensures that subsequent calls will see isMessageProcessing = true immediately
     const { operationId } = chatStore.startOperation({
       context: { ...context, messageId },
       type: 'regenerate',
     });
 
     try {
+      // Find the message in current conversation messages
+      const currentIndex = displayMessages.findIndex((c) => c.id === messageId);
+      const item = displayMessages[currentIndex];
+      if (!item) {
+        chatStore.completeOperation(operationId);
+        return;
+      }
+      const initialContext = buildRetryInitialContext(item.editorData);
+
+      // Get context messages up to and including the target message
+      const contextMessages = displayMessages.slice(0, currentIndex + 1);
+      if (contextMessages.length <= 0) {
+        chatStore.completeOperation(operationId);
+        return;
+      }
+
+      // ===== Hook: onBeforeRegenerate =====
+      if (hooks.onBeforeRegenerate) {
+        const shouldProceed = await hooks.onBeforeRegenerate(messageId);
+        if (shouldProceed === false) {
+          chatStore.completeOperation(operationId);
+          return;
+        }
+      }
+
       // Calculate next branch index by counting children of this user message
       // We need to count how many assistant messages have this user message as parent
       const { dbMessages } = get();
