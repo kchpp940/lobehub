@@ -8,7 +8,7 @@ import { defineAction } from '../defineAction';
 export const regenerateAction = defineAction({
   key: 'regenerate',
   useBuild: (ctx) => {
-    const { t } = useTranslation('common');
+    const { t } = useTranslation('chat');
 
     const targetMessageId = ctx.role === 'user' ? ctx.id : ctx.data.parentId;
 
@@ -34,7 +34,7 @@ export const regenerateAction = defineAction({
         },
         icon: RotateCcw,
         key: 'regenerate',
-        label: t('regenerate'),
+        label: t('messageAction.regenerate'),
         spin: isRegenerating || undefined,
       }),
       [

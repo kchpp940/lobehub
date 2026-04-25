@@ -602,6 +602,136 @@ describe('Generation Actions', () => {
       expect(mockStartOperation).not.toHaveBeenCalled();
       expect(mockDeleteMessage).not.toHaveBeenCalled();
     });
+
+    it('should delete current assistant message first then call regenerate on parent user message', async () => {
+      // Regression test: delAndRegenerate should:
+      // 1. Delete the current assistant message FIRST
+      // 2. Then call regenerateUserMessage on the PARENT user message
+      // 3. The branch semantics should be based on the parent user message's children
+      //
+      // This test verifies that:
+      // - deleteMessage is called with the assistant message ID
+      // - regenerateUserMessage is called with the parent user message ID
+      // - The order is correct (delete first, then regenerate)
+
+      const { useChatStore } = await import('@/store/chat');
+
+      const context: ConversationContext = {
+        agentId: 'session-1',
+        topicId: 'topic-1',
+        threadId: null,
+        groupId: 'group-1',
+      };
+
+      // Track calls to verify order and parameters
+      const callOrder: string[] = [];
+      const deleteMessageCalls: string[] = [];
+      let regenerateUserMessageCalledWith: string | undefined;
+
+      // Setup: user message (user-1) has 2 assistant children (assistant-1 and assistant-2)
+      // We will call delAndRegenerateMessage on assistant-1
+      const displayMessages = [
+        { id: 'user-1', role: 'user', content: 'Hello' },
+        { id: 'assistant-1', role: 'assistant', content: 'Response 1', parentId: 'user-1' },
+        { id: 'assistant-2', role: 'assistant', content: 'Response 2', parentId: 'user-1' },
+      ];
+
+      // dbMessages includes all children for branch index calculation
+      const dbMessages = [
+        { id: 'user-1', role: 'user', content: 'Hello' },
+        { id: 'assistant-1', role: 'assistant', content: 'Response 1', parentId: 'user-1' },
+        { id: 'assistant-2', role: 'assistant', content: 'Response 2', parentId: 'user-1' },
+      ];
+
+      // Create store first so we can mock regenerateUserMessage
+      const store = createStore({ context });
+
+      // Mock useChatStore.getState
+      vi.mocked(useChatStore.getState).mockReturnValue({
+        messagesMap: {},
+        operations: {},
+        operationsByMessage: {},
+        startOperation: vi.fn().mockImplementation(() => {
+          callOrder.push('startOperation');
+          return { operationId: 'test-op-id' };
+        }),
+        completeOperation: vi.fn().mockImplementation(() => {
+          callOrder.push('completeOperation');
+        }),
+        failOperation: mockFailOperation,
+        deleteMessage: vi.fn().mockImplementation((messageId: string) => {
+          callOrder.push('deleteMessage');
+          deleteMessageCalls.push(messageId);
+          return Promise.resolve();
+        }),
+        switchMessageBranch: vi.fn().mockImplementation(() => {
+          callOrder.push('switchMessageBranch');
+          return Promise.resolve();
+        }),
+        internal_execAgentRuntime: vi.fn().mockImplementation(() => {
+          callOrder.push('internal_execAgentRuntime');
+          return Promise.resolve();
+        }),
+        isGatewayModeEnabled: mockIsGatewayModeEnabled,
+      } as any);
+
+      // Set displayMessages and dbMessages
+      act(() => {
+        store.setState({
+          displayMessages,
+          dbMessages,
+        } as any);
+      });
+
+      // Mock regenerateUserMessage on the store to track calls
+      const originalRegenerateUserMessage = store.getState().regenerateUserMessage;
+      const mockRegenerateUserMessage = vi.fn().mockImplementation(async (userId: string) => {
+        callOrder.push('regenerateUserMessage');
+        regenerateUserMessageCalledWith = userId;
+        // We need to actually call the original to complete the test
+        // But we need to re-mock useChatStore.getState for the inner call
+        vi.mocked(useChatStore.getState).mockReturnValue({
+          messagesMap: {},
+          operations: {},
+          operationsByMessage: {},
+          startOperation: vi.fn().mockReturnValue({ operationId: 'inner-op-id' }),
+          completeOperation: mockCompleteOperation,
+          failOperation: mockFailOperation,
+          deleteMessage: mockDeleteMessage,
+          switchMessageBranch: mockSwitchMessageBranch,
+          internal_execAgentRuntime: mockInternalExecAgentRuntime,
+          isGatewayModeEnabled: mockIsGatewayModeEnabled,
+        } as any);
+      });
+
+      // Replace the store's regenerateUserMessage with our mock
+      act(() => {
+        store.setState({
+          regenerateUserMessage: mockRegenerateUserMessage,
+        } as any);
+      });
+
+      await act(async () => {
+        await store.getState().delAndRegenerateMessage('assistant-1');
+      });
+
+      // CRITICAL: deleteMessage should be called with 'assistant-1' (the assistant message)
+      expect(deleteMessageCalls).toContain('assistant-1');
+
+      // CRITICAL: regenerateUserMessage should be called with 'user-1' (the parent user message)
+      // This is what "branch semantics are preserved" means:
+      // The regeneration is based on the parent user message, not the deleted assistant message
+      expect(regenerateUserMessageCalledWith).toBe('user-1');
+
+      // Verify call order: deleteMessage should be called BEFORE regenerateUserMessage
+      const deleteIndex = callOrder.indexOf('deleteMessage');
+      const regenerateIndex = callOrder.indexOf('regenerateUserMessage');
+
+      expect(deleteIndex).toBeLessThan(regenerateIndex);
+
+      // Also verify startOperation is called first
+      expect(callOrder[0]).toBe('startOperation');
+    });
   });
 
   describe('delAndResendThreadMessage', () => {
@@ -1147,6 +1277,84 @@ describe('Generation Actions', () => {
 
       // Should NOT have called internal_execAgentRuntime
       expect(mockInternalExecAgentRuntime).not.toHaveBeenCalled();
+    });
+
+    it('should switch to new branch based on existing child message count', async () => {
+      // Regression test: regenerate should switch to new branch based on existing child message count
+      // This test verifies the branch switching logic with various child counts
+
+      const { useChatStore } = await import('@/store/chat');
+
+      const context: ConversationContext = {
+        agentId: 'session-1',
+        topicId: 'topic-1',
+        threadId: null,
+        groupId: 'group-1',
+      };
+
+      // Test cases: different child message counts
+      const testCases = [
+        { childCount: 0, expectedBranchIndex: 0, description: 'no children' },
+        { childCount: 1, expectedBranchIndex: 1, description: 'one child' },
+        { childCount: 2, expectedBranchIndex: 2, description: 'two children' },
+        { childCount: 5, expectedBranchIndex: 5, description: 'five children' },
+      ];
+
+      for (const testCase of testCases) {
+        const { childCount, expectedBranchIndex, description } = testCase;
+
+        // Create dbMessages with specified number of child messages
+        const dbMessages: any[] = [
+          { id: 'user-msg', role: 'user', content: 'Hello' },
+        ];
+
+        // Add child messages
+        for (let i = 0; i < childCount; i++) {
+          dbMessages.push({
+            id: `child-${i}`,
+            role: 'assistant',
+            content: `Response ${i}`,
+            parentId: 'user-msg',
+          });
+        }
+
+        // Re-setup mock for each test case
+        const trackedSwitchMessageBranch = vi.fn();
+        vi.mocked(useChatStore.getState).mockReturnValue({
+          messagesMap: {},
+          operations: {},
+          operationsByMessage: {},
+          startOperation: vi.fn().mockReturnValue({ operationId: `op-${childCount}` }),
+          completeOperation: mockCompleteOperation,
+          failOperation: mockFailOperation,
+          internal_execAgentRuntime: mockInternalExecAgentRuntime,
+          isGatewayModeEnabled: mockIsGatewayModeEnabled,
+          switchMessageBranch: trackedSwitchMessageBranch,
+        } as any);
+
+        const store = createStore({ context });
+
+        act(() => {
+          store.setState({
+            displayMessages: [{ id: 'user-msg', role: 'user', content: 'Hello' }],
+            dbMessages,
+          } as any);
+        });
+
+        await act(async () => {
+          await store.getState().regenerateUserMessage('user-msg');
+        });
+
+        // CRITICAL: branch index should equal the number of existing child messages
+        // This ensures that each regenerate creates a new branch without overwriting existing ones
+        expect(trackedSwitchMessageBranch).toHaveBeenCalledWith(
+          'user-msg',
+          expectedBranchIndex,
+          expect.objectContaining({ operationId: expect.any(String) }),
+        );
+
+        vi.clearAllMocks();
+      }
     });
   });
 
