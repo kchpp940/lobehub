@@ -1504,4 +1504,1068 @@ describe('Generation Actions', () => {
       expect(mockStartOperation).not.toHaveBeenCalled();
     });
   });
+
+  describe('System: Branch Semantics Integration', () => {
+    describe('regenerateUserMessage branch index calculation', () => {
+      it('should use dbMessages children count as branch index (0 when no children)', async () => {
+        const { useChatStore } = await import('@/store/chat');
+        const trackedSwitchMessageBranch = vi.fn();
+
+        vi.mocked(useChatStore.getState).mockReturnValue({
+          messagesMap: {},
+          operations: {},
+          operationsByMessage: {},
+          startOperation: vi.fn().mockReturnValue({ operationId: 'op-test' }),
+          completeOperation: mockCompleteOperation,
+          failOperation: mockFailOperation,
+          internal_execAgentRuntime: mockInternalExecAgentRuntime,
+          isGatewayModeEnabled: mockIsGatewayModeEnabled,
+          switchMessageBranch: trackedSwitchMessageBranch,
+        } as any);
+
+        const context: ConversationContext = {
+          agentId: 'session-1',
+          topicId: 'topic-1',
+          threadId: null,
+        };
+
+        const store = createStore({ context });
+
+        act(() => {
+          store.setState({
+            displayMessages: [{ id: 'user-1', role: 'user', content: 'Hello' }],
+            dbMessages: [{ id: 'user-1', role: 'user', content: 'Hello' }],
+          } as any);
+        });
+
+        await act(async () => {
+          await store.getState().regenerateUserMessage('user-1');
+        });
+
+        expect(trackedSwitchMessageBranch).toHaveBeenCalledWith(
+          'user-1',
+          0,
+          expect.objectContaining({ operationId: 'op-test' }),
+        );
+      });
+
+      it('should increment branch index with each regeneration (db-based)', async () => {
+        const { useChatStore } = await import('@/store/chat');
+
+        const context: ConversationContext = {
+          agentId: 'session-1',
+          topicId: 'topic-1',
+          threadId: null,
+        };
+
+        const testCases = [
+          {
+            dbMessages: [
+              { id: 'user-1', role: 'user', content: 'Hello' },
+            ],
+            expectedBranchIndex: 0,
+            description: '0 existing children → branch 0',
+          },
+          {
+            dbMessages: [
+              { id: 'user-1', role: 'user', content: 'Hello' },
+              { id: 'assistant-0', role: 'assistant', content: 'Response 0', parentId: 'user-1' },
+            ],
+            expectedBranchIndex: 1,
+            description: '1 existing child → branch 1',
+          },
+          {
+            dbMessages: [
+              { id: 'user-1', role: 'user', content: 'Hello' },
+              { id: 'assistant-0', role: 'assistant', content: 'Response 0', parentId: 'user-1' },
+              { id: 'assistant-1', role: 'assistant', content: 'Response 1', parentId: 'user-1' },
+              { id: 'assistant-2', role: 'assistant', content: 'Response 2', parentId: 'user-1' },
+            ],
+            expectedBranchIndex: 3,
+            description: '3 existing children → branch 3',
+          },
+        ];
+
+        for (const testCase of testCases) {
+          const trackedSwitchMessageBranch = vi.fn();
+
+          vi.mocked(useChatStore.getState).mockReturnValue({
+            messagesMap: {},
+            operations: {},
+            operationsByMessage: {},
+            startOperation: vi.fn().mockReturnValue({ operationId: `op-${testCase.expectedBranchIndex}` }),
+            completeOperation: mockCompleteOperation,
+            failOperation: mockFailOperation,
+            internal_execAgentRuntime: mockInternalExecAgentRuntime,
+            isGatewayModeEnabled: mockIsGatewayModeEnabled,
+            switchMessageBranch: trackedSwitchMessageBranch,
+          } as any);
+
+          const store = createStore({ context });
+
+          act(() => {
+            store.setState({
+              displayMessages: [testCase.dbMessages[0]],
+              dbMessages: testCase.dbMessages,
+            } as any);
+          });
+
+          await act(async () => {
+            await store.getState().regenerateUserMessage('user-1');
+          });
+
+          expect(trackedSwitchMessageBranch).toHaveBeenCalledWith(
+            'user-1',
+            testCase.expectedBranchIndex,
+            expect.anything(),
+          );
+
+          vi.clearAllMocks();
+        }
+      });
+
+      it('should only count direct children (not nested tool messages) for branch index', async () => {
+        const { useChatStore } = await import('@/store/chat');
+        const trackedSwitchMessageBranch = vi.fn();
+
+        vi.mocked(useChatStore.getState).mockReturnValue({
+          messagesMap: {},
+          operations: {},
+          operationsByMessage: {},
+          startOperation: vi.fn().mockReturnValue({ operationId: 'op-test' }),
+          completeOperation: mockCompleteOperation,
+          failOperation: mockFailOperation,
+          internal_execAgentRuntime: mockInternalExecAgentRuntime,
+          isGatewayModeEnabled: mockIsGatewayModeEnabled,
+          switchMessageBranch: trackedSwitchMessageBranch,
+        } as any);
+
+        const context: ConversationContext = {
+          agentId: 'session-1',
+          topicId: 'topic-1',
+          threadId: null,
+        };
+
+        const store = createStore({ context });
+
+        const dbMessagesWithNestedTools = [
+          { id: 'user-1', role: 'user', content: 'Use tools' },
+          { id: 'assistant-0', role: 'assistant', content: 'Let me search...', parentId: 'user-1' },
+          { id: 'tool-1', role: 'tool', content: 'Search result', parentId: 'assistant-0' },
+          { id: 'assistant-0-cont', role: 'assistant', content: 'Based on search...', parentId: 'tool-1' },
+          { id: 'assistant-1', role: 'assistant', content: 'Different approach', parentId: 'user-1' },
+          { id: 'unrelated', role: 'assistant', content: 'Not a child' },
+        ];
+
+        act(() => {
+          store.setState({
+            displayMessages: [dbMessagesWithNestedTools[0]],
+            dbMessages: dbMessagesWithNestedTools,
+          } as any);
+        });
+
+        await act(async () => {
+          await store.getState().regenerateUserMessage('user-1');
+        });
+
+        expect(trackedSwitchMessageBranch).toHaveBeenCalledWith(
+          'user-1',
+          2,
+          expect.anything(),
+        );
+      });
+    });
+
+    describe('regenerateAssistantMessage branch semantics', () => {
+      it('should use parent user message for branch calculation, not the assistant message', async () => {
+        const { useChatStore } = await import('@/store/chat');
+        const trackedSwitchMessageBranch = vi.fn();
+
+        const context: ConversationContext = {
+          agentId: 'session-1',
+          topicId: 'topic-1',
+          threadId: null,
+        };
+
+        const dbMessages = [
+          { id: 'user-1', role: 'user', content: 'Hello' },
+          { id: 'assistant-0', role: 'assistant', content: 'First response', parentId: 'user-1' },
+          { id: 'assistant-1', role: 'assistant', content: 'Second response', parentId: 'user-1' },
+        ];
+
+        vi.mocked(useChatStore.getState).mockReturnValue({
+          messagesMap: {},
+          operations: {},
+          operationsByMessage: {},
+          startOperation: vi.fn().mockReturnValue({ operationId: 'op-test' }),
+          completeOperation: mockCompleteOperation,
+          failOperation: mockFailOperation,
+          internal_execAgentRuntime: mockInternalExecAgentRuntime,
+          isGatewayModeEnabled: mockIsGatewayModeEnabled,
+          switchMessageBranch: trackedSwitchMessageBranch,
+        } as any);
+
+        const store = createStore({ context });
+
+        act(() => {
+          store.setState({
+            displayMessages: dbMessages,
+            dbMessages,
+          } as any);
+        });
+
+        await act(async () => {
+          await store.getState().regenerateAssistantMessage('assistant-1');
+        });
+
+        expect(trackedSwitchMessageBranch).toHaveBeenCalledWith(
+          'user-1',
+          2,
+          expect.anything(),
+        );
+      });
+
+      it('should create operation with parent user message ID for consistency', async () => {
+        const { useChatStore } = await import('@/store/chat');
+
+        const context: ConversationContext = {
+          agentId: 'session-1',
+          topicId: 'topic-1',
+          threadId: null,
+        };
+
+        const startOperationCalls: { messageId: string; type: string }[] = [];
+
+        vi.mocked(useChatStore.getState).mockReturnValue({
+          messagesMap: {},
+          operations: {},
+          operationsByMessage: {},
+          startOperation: vi.fn().mockImplementation((params: any) => {
+            startOperationCalls.push({
+              messageId: params.context?.messageId,
+              type: params.type,
+            });
+            return { operationId: 'op-test' };
+          }),
+          completeOperation: mockCompleteOperation,
+          failOperation: mockFailOperation,
+          internal_execAgentRuntime: mockInternalExecAgentRuntime,
+          isGatewayModeEnabled: mockIsGatewayModeEnabled,
+          switchMessageBranch: mockSwitchMessageBranch,
+        } as any);
+
+        const store = createStore({ context });
+
+        act(() => {
+          store.setState({
+            displayMessages: [
+              { id: 'user-parent', role: 'user', content: 'Hello' },
+              { id: 'assistant-child', role: 'assistant', content: 'Hi', parentId: 'user-parent' },
+            ],
+            dbMessages: [
+              { id: 'user-parent', role: 'user', content: 'Hello' },
+              { id: 'assistant-child', role: 'assistant', content: 'Hi', parentId: 'user-parent' },
+            ],
+          } as any);
+        });
+
+        await act(async () => {
+          await store.getState().regenerateAssistantMessage('assistant-child');
+        });
+
+        expect(startOperationCalls.length).toBe(1);
+        expect(startOperationCalls[0].messageId).toBe('user-parent');
+        expect(startOperationCalls[0].type).toBe('regenerate');
+      });
+    });
+
+    describe('delAndRegenerateMessage branch semantics', () => {
+      it('should delete THEN regenerate, with branch index based on post-delete children count', async () => {
+        const { useChatStore } = await import('@/store/chat');
+
+        const context: ConversationContext = {
+          agentId: 'session-1',
+          topicId: 'topic-1',
+          threadId: null,
+        };
+
+        const callOrder: string[] = [];
+        const deleteMessageCalls: string[] = [];
+        const switchMessageBranchCalls: { messageId: string; branchIndex: number }[] = [];
+
+        vi.mocked(useChatStore.getState).mockReturnValue({
+          messagesMap: {},
+          operations: {},
+          operationsByMessage: {},
+          startOperation: vi.fn().mockImplementation(() => {
+            callOrder.push('startOperation');
+            return { operationId: 'op-test' };
+          }),
+          completeOperation: vi.fn().mockImplementation(() => {
+            callOrder.push('completeOperation');
+          }),
+          failOperation: mockFailOperation,
+          deleteMessage: vi.fn().mockImplementation((messageId: string) => {
+            callOrder.push('deleteMessage');
+            deleteMessageCalls.push(messageId);
+            return Promise.resolve();
+          }),
+          switchMessageBranch: vi.fn().mockImplementation((messageId: string, branchIndex: number) => {
+            callOrder.push('switchMessageBranch');
+            switchMessageBranchCalls.push({ messageId, branchIndex });
+            return Promise.resolve();
+          }),
+          internal_execAgentRuntime: vi.fn().mockImplementation(() => {
+            callOrder.push('internal_execAgentRuntime');
+            return Promise.resolve();
+          }),
+          isGatewayModeEnabled: mockIsGatewayModeEnabled,
+        } as any);
+
+        const store = createStore({ context });
+
+        const initialDbMessages = [
+          { id: 'user-1', role: 'user', content: 'Hello' },
+          { id: 'assistant-0', role: 'assistant', content: 'First', parentId: 'user-1' },
+          { id: 'assistant-1', role: 'assistant', content: 'Second', parentId: 'user-1' },
+          { id: 'assistant-2', role: 'assistant', content: 'Third (to delete)', parentId: 'user-1' },
+        ];
+
+        act(() => {
+          store.setState({
+            displayMessages: initialDbMessages,
+            dbMessages: initialDbMessages,
+          } as any);
+        });
+
+        await act(async () => {
+          await store.getState().delAndRegenerateMessage('assistant-2');
+        });
+
+        expect(callOrder).toEqual([
+          'startOperation',
+          'deleteMessage',
+          'switchMessageBranch',
+          'internal_execAgentRuntime',
+          'completeOperation',
+        ]);
+
+        expect(deleteMessageCalls).toContain('assistant-2');
+
+        expect(switchMessageBranchCalls.length).toBe(1);
+        expect(switchMessageBranchCalls[0].messageId).toBe('user-1');
+        expect(switchMessageBranchCalls[0].branchIndex).toBe(3);
+      });
+
+      it('should preserve operationId across deleteMessage, switchMessageBranch, and regenerate', async () => {
+        const { useChatStore } = await import('@/store/chat');
+
+        const context: ConversationContext = {
+          agentId: 'session-1',
+          topicId: 'topic-1',
+          threadId: null,
+        };
+
+        const expectedOperationId = 'del-reg-op-123';
+        let deleteMessageOptions: any = null;
+        let switchMessageBranchOptions: any = null;
+
+        vi.mocked(useChatStore.getState).mockReturnValue({
+          messagesMap: {},
+          operations: {},
+          operationsByMessage: {},
+          startOperation: vi.fn().mockReturnValue({ operationId: expectedOperationId }),
+          completeOperation: mockCompleteOperation,
+          failOperation: mockFailOperation,
+          deleteMessage: vi.fn().mockImplementation((_messageId: string, options?: any) => {
+            deleteMessageOptions = options;
+            return Promise.resolve();
+          }),
+          switchMessageBranch: vi.fn().mockImplementation((_messageId: string, _branchIndex: number, options?: any) => {
+            switchMessageBranchOptions = options;
+            return Promise.resolve();
+          }),
+          internal_execAgentRuntime: mockInternalExecAgentRuntime,
+          isGatewayModeEnabled: mockIsGatewayModeEnabled,
+        } as any);
+
+        const store = createStore({ context });
+
+        act(() => {
+          store.setState({
+            displayMessages: [
+              { id: 'user-1', role: 'user', content: 'Hello' },
+              { id: 'assistant-1', role: 'assistant', content: 'Hi', parentId: 'user-1' },
+            ],
+            dbMessages: [
+              { id: 'user-1', role: 'user', content: 'Hello' },
+              { id: 'assistant-1', role: 'assistant', content: 'Hi', parentId: 'user-1' },
+            ],
+          } as any);
+        });
+
+        await act(async () => {
+          await store.getState().delAndRegenerateMessage('assistant-1');
+        });
+
+        expect(deleteMessageOptions?.operationId).toBe(expectedOperationId);
+        expect(switchMessageBranchOptions?.operationId).toBe(expectedOperationId);
+      });
+    });
+  });
+
+  describe('System: Operation Lifecycle Integration', () => {
+    describe('regenerateUserMessage lifecycle states', () => {
+      it('should complete lifecycle: start → switch → execute → complete (client mode)', async () => {
+        const { useChatStore } = await import('@/store/chat');
+
+        const context: ConversationContext = {
+          agentId: 'session-1',
+          topicId: 'topic-1',
+          threadId: null,
+        };
+
+        const lifecycleStates: string[] = [];
+
+        vi.mocked(useChatStore.getState).mockReturnValue({
+          messagesMap: {},
+          operations: {},
+          operationsByMessage: {},
+          startOperation: vi.fn().mockImplementation(() => {
+            lifecycleStates.push('startOperation');
+            return { operationId: 'op-test' };
+          }),
+          completeOperation: vi.fn().mockImplementation(() => {
+            lifecycleStates.push('completeOperation');
+          }),
+          failOperation: mockFailOperation,
+          switchMessageBranch: vi.fn().mockImplementation(() => {
+            lifecycleStates.push('switchMessageBranch');
+            return Promise.resolve();
+          }),
+          internal_execAgentRuntime: vi.fn().mockImplementation(() => {
+            lifecycleStates.push('internal_execAgentRuntime');
+            return Promise.resolve();
+          }),
+          isGatewayModeEnabled: vi.fn(() => false),
+        } as any);
+
+        const store = createStore({ context });
+
+        act(() => {
+          store.setState({
+            displayMessages: [{ id: 'user-1', role: 'user', content: 'Hello' }],
+            dbMessages: [{ id: 'user-1', role: 'user', content: 'Hello' }],
+          } as any);
+        });
+
+        await act(async () => {
+          await store.getState().regenerateUserMessage('user-1');
+        });
+
+        expect(lifecycleStates).toEqual([
+          'startOperation',
+          'switchMessageBranch',
+          'internal_execAgentRuntime',
+          'completeOperation',
+        ]);
+      });
+
+      it('should not complete immediately in gateway mode (waits for onComplete)', async () => {
+        const { useChatStore } = await import('@/store/chat');
+
+        const context: ConversationContext = {
+          agentId: 'session-1',
+          topicId: 'topic-1',
+          threadId: null,
+        };
+
+        const lifecycleStates: string[] = [];
+        let capturedOnComplete: (() => void) | undefined;
+
+        vi.mocked(useChatStore.getState).mockReturnValue({
+          messagesMap: {},
+          operations: {},
+          operationsByMessage: {},
+          startOperation: vi.fn().mockImplementation(() => {
+            lifecycleStates.push('startOperation');
+            return { operationId: 'op-gateway' };
+          }),
+          completeOperation: vi.fn().mockImplementation(() => {
+            lifecycleStates.push('completeOperation');
+          }),
+          failOperation: mockFailOperation,
+          switchMessageBranch: vi.fn().mockImplementation(() => {
+            lifecycleStates.push('switchMessageBranch');
+            return Promise.resolve();
+          }),
+          executeGatewayAgent: vi.fn().mockImplementation((params: any) => {
+            lifecycleStates.push('executeGatewayAgent');
+            capturedOnComplete = params.onComplete;
+            return Promise.resolve();
+          }),
+          isGatewayModeEnabled: vi.fn(() => true),
+        } as any);
+
+        const store = createStore({ context });
+
+        act(() => {
+          store.setState({
+            displayMessages: [{ id: 'user-1', role: 'user', content: 'Hello' }],
+            dbMessages: [{ id: 'user-1', role: 'user', content: 'Hello' }],
+          } as any);
+        });
+
+        await act(async () => {
+          await store.getState().regenerateUserMessage('user-1');
+        });
+
+        expect(lifecycleStates).toEqual([
+          'startOperation',
+          'switchMessageBranch',
+          'executeGatewayAgent',
+        ]);
+        expect(lifecycleStates).not.toContain('completeOperation');
+
+        expect(capturedOnComplete).toBeDefined();
+
+        if (capturedOnComplete) {
+          capturedOnComplete();
+        }
+
+        expect(lifecycleStates).toContain('completeOperation');
+      });
+
+      it('should fail operation on error during execution', async () => {
+        const { useChatStore } = await import('@/store/chat');
+
+        const context: ConversationContext = {
+          agentId: 'session-1',
+          topicId: 'topic-1',
+          threadId: null,
+        };
+
+        const testError = new Error('Agent runtime failed');
+
+        vi.mocked(useChatStore.getState).mockReturnValue({
+          messagesMap: {},
+          operations: {},
+          operationsByMessage: {},
+          startOperation: vi.fn().mockReturnValue({ operationId: 'op-failure' }),
+          completeOperation: mockCompleteOperation,
+          failOperation: mockFailOperation,
+          switchMessageBranch: vi.fn().mockResolvedValue(undefined),
+          internal_execAgentRuntime: vi.fn().mockRejectedValue(testError),
+          isGatewayModeEnabled: vi.fn(() => false),
+        } as any);
+
+        const store = createStore({ context });
+
+        act(() => {
+          store.setState({
+            displayMessages: [{ id: 'user-1', role: 'user', content: 'Hello' }],
+            dbMessages: [{ id: 'user-1', role: 'user', content: 'Hello' }],
+          } as any);
+        });
+
+        await expect(
+          act(async () => {
+            await store.getState().regenerateUserMessage('user-1');
+          }),
+        ).rejects.toThrow(testError);
+
+        expect(mockFailOperation).toHaveBeenCalledWith('op-failure', expect.anything());
+        expect(mockCompleteOperation).not.toHaveBeenCalled();
+      });
+
+      it('should complete operation when onBeforeRegenerate returns false', async () => {
+        const { useChatStore } = await import('@/store/chat');
+
+        const onBeforeRegenerate = vi.fn().mockResolvedValue(false);
+
+        const context: ConversationContext = {
+          agentId: 'session-1',
+          topicId: 'topic-1',
+          threadId: null,
+        };
+
+        const store = createStore({
+          context,
+          hooks: { onBeforeRegenerate } as Partial<ConversationHooks>,
+        });
+
+        vi.mocked(useChatStore.getState).mockReturnValue({
+          messagesMap: {},
+          operations: {},
+          operationsByMessage: {},
+          startOperation: mockStartOperation,
+          completeOperation: mockCompleteOperation,
+          failOperation: mockFailOperation,
+          switchMessageBranch: mockSwitchMessageBranch,
+          internal_execAgentRuntime: mockInternalExecAgentRuntime,
+          isGatewayModeEnabled: mockIsGatewayModeEnabled,
+        } as any);
+
+        act(() => {
+          store.setState({
+            displayMessages: [{ id: 'user-1', role: 'user', content: 'Hello' }],
+            dbMessages: [{ id: 'user-1', role: 'user', content: 'Hello' }],
+          } as any);
+        });
+
+        await act(async () => {
+          await store.getState().regenerateUserMessage('user-1');
+        });
+
+        expect(mockStartOperation).toHaveBeenCalled();
+        expect(mockCompleteOperation).toHaveBeenCalledWith('test-op-id');
+        expect(mockSwitchMessageBranch).not.toHaveBeenCalled();
+        expect(mockInternalExecAgentRuntime).not.toHaveBeenCalled();
+      });
+    });
+
+    describe('delAndRegenerateMessage lifecycle', () => {
+      it('should complete full lifecycle: start → delete → regenerate → complete', async () => {
+        const { useChatStore } = await import('@/store/chat');
+
+        const context: ConversationContext = {
+          agentId: 'session-1',
+          topicId: 'topic-1',
+          threadId: null,
+        };
+
+        const lifecycleStates: string[] = [];
+
+        vi.mocked(useChatStore.getState).mockReturnValue({
+          messagesMap: {},
+          operations: {},
+          operationsByMessage: {},
+          startOperation: vi.fn().mockImplementation(() => {
+            lifecycleStates.push('startOperation');
+            return { operationId: 'op-del-reg' };
+          }),
+          completeOperation: vi.fn().mockImplementation(() => {
+            lifecycleStates.push('completeOperation');
+          }),
+          failOperation: mockFailOperation,
+          deleteMessage: vi.fn().mockImplementation(() => {
+            lifecycleStates.push('deleteMessage');
+            return Promise.resolve();
+          }),
+          switchMessageBranch: vi.fn().mockImplementation(() => {
+            lifecycleStates.push('switchMessageBranch');
+            return Promise.resolve();
+          }),
+          internal_execAgentRuntime: vi.fn().mockImplementation(() => {
+            lifecycleStates.push('internal_execAgentRuntime');
+            return Promise.resolve();
+          }),
+          isGatewayModeEnabled: mockIsGatewayModeEnabled,
+        } as any);
+
+        const store = createStore({ context });
+
+        act(() => {
+          store.setState({
+            displayMessages: [
+              { id: 'user-1', role: 'user', content: 'Hello' },
+              { id: 'assistant-1', role: 'assistant', content: 'Hi', parentId: 'user-1' },
+            ],
+            dbMessages: [
+              { id: 'user-1', role: 'user', content: 'Hello' },
+              { id: 'assistant-1', role: 'assistant', content: 'Hi', parentId: 'user-1' },
+            ],
+          } as any);
+        });
+
+        await act(async () => {
+          await store.getState().delAndRegenerateMessage('assistant-1');
+        });
+
+        expect(lifecycleStates).toEqual([
+          'startOperation',
+          'deleteMessage',
+          'switchMessageBranch',
+          'internal_execAgentRuntime',
+          'completeOperation',
+        ]);
+      });
+
+      it('should fail operation if deleteMessage throws', async () => {
+        const { useChatStore } = await import('@/store/chat');
+
+        const context: ConversationContext = {
+          agentId: 'session-1',
+          topicId: 'topic-1',
+          threadId: null,
+        };
+
+        const deleteError = new Error('Failed to delete message');
+
+        vi.mocked(useChatStore.getState).mockReturnValue({
+          messagesMap: {},
+          operations: {},
+          operationsByMessage: {},
+          startOperation: vi.fn().mockReturnValue({ operationId: 'op-del-fail' }),
+          completeOperation: mockCompleteOperation,
+          failOperation: mockFailOperation,
+          deleteMessage: vi.fn().mockRejectedValue(deleteError),
+        } as any);
+
+        const store = createStore({ context });
+
+        act(() => {
+          store.setState({
+            displayMessages: [
+              { id: 'user-1', role: 'user', content: 'Hello' },
+              { id: 'assistant-1', role: 'assistant', content: 'Hi', parentId: 'user-1' },
+            ],
+          } as any);
+        });
+
+        await expect(
+          act(async () => {
+            await store.getState().delAndRegenerateMessage('assistant-1');
+          }),
+        ).rejects.toThrow(deleteError);
+
+        expect(mockFailOperation).toHaveBeenCalledWith('op-del-fail', expect.anything());
+        expect(mockCompleteOperation).not.toHaveBeenCalled();
+      });
+    });
+
+    describe('onRegenerateComplete hook integration', () => {
+      it('should call onRegenerateComplete after client mode regeneration completes', async () => {
+        const { useChatStore } = await import('@/store/chat');
+
+        const onRegenerateComplete = vi.fn();
+
+        const context: ConversationContext = {
+          agentId: 'session-1',
+          topicId: 'topic-1',
+          threadId: null,
+        };
+
+        const store = createStore({
+          context,
+          hooks: { onRegenerateComplete } as Partial<ConversationHooks>,
+        });
+
+        vi.mocked(useChatStore.getState).mockReturnValue({
+          messagesMap: {},
+          operations: {},
+          operationsByMessage: {},
+          startOperation: mockStartOperation,
+          completeOperation: mockCompleteOperation,
+          failOperation: mockFailOperation,
+          switchMessageBranch: mockSwitchMessageBranch,
+          internal_execAgentRuntime: mockInternalExecAgentRuntime,
+          isGatewayModeEnabled: vi.fn(() => false),
+        } as any);
+
+        act(() => {
+          store.setState({
+            displayMessages: [{ id: 'user-1', role: 'user', content: 'Hello' }],
+            dbMessages: [{ id: 'user-1', role: 'user', content: 'Hello' }],
+          } as any);
+        });
+
+        await act(async () => {
+          await store.getState().regenerateUserMessage('user-1');
+        });
+
+        expect(onRegenerateComplete).toHaveBeenCalledWith('user-1');
+      });
+
+      it('should call onRegenerateComplete via onComplete callback in gateway mode', async () => {
+        const { useChatStore } = await import('@/store/chat');
+
+        const onRegenerateComplete = vi.fn();
+
+        const context: ConversationContext = {
+          agentId: 'session-1',
+          topicId: 'topic-1',
+          threadId: null,
+        };
+
+        const store = createStore({
+          context,
+          hooks: { onRegenerateComplete } as Partial<ConversationHooks>,
+        });
+
+        let capturedOnComplete: (() => void) | undefined;
+
+        vi.mocked(useChatStore.getState).mockReturnValue({
+          messagesMap: {},
+          operations: {},
+          operationsByMessage: {},
+          startOperation: mockStartOperation,
+          completeOperation: mockCompleteOperation,
+          failOperation: mockFailOperation,
+          switchMessageBranch: mockSwitchMessageBranch,
+          executeGatewayAgent: vi.fn().mockImplementation((params: any) => {
+            capturedOnComplete = params.onComplete;
+            return Promise.resolve();
+          }),
+          isGatewayModeEnabled: vi.fn(() => true),
+        } as any);
+
+        act(() => {
+          store.setState({
+            displayMessages: [{ id: 'user-1', role: 'user', content: 'Hello' }],
+            dbMessages: [{ id: 'user-1', role: 'user', content: 'Hello' }],
+          } as any);
+        });
+
+        await act(async () => {
+          await store.getState().regenerateUserMessage('user-1');
+        });
+
+        expect(onRegenerateComplete).not.toHaveBeenCalled();
+
+        if (capturedOnComplete) {
+          capturedOnComplete();
+        }
+
+        expect(onRegenerateComplete).toHaveBeenCalledWith('user-1');
+      });
+    });
+  });
+
+  describe('System: Call Order Integration', () => {
+    describe('regenerateUserMessage call order', () => {
+      it('should follow: startOperation → switchMessageBranch → execAgent → completeOperation', async () => {
+        const { useChatStore } = await import('@/store/chat');
+
+        const context: ConversationContext = {
+          agentId: 'session-1',
+          topicId: 'topic-1',
+          threadId: null,
+        };
+
+        const callOrder: string[] = [];
+
+        vi.mocked(useChatStore.getState).mockReturnValue({
+          messagesMap: {},
+          operations: {},
+          operationsByMessage: {},
+          startOperation: vi.fn().mockImplementation(() => {
+            callOrder.push('startOperation');
+            return { operationId: 'op-test' };
+          }),
+          completeOperation: vi.fn().mockImplementation(() => {
+            callOrder.push('completeOperation');
+          }),
+          failOperation: mockFailOperation,
+          switchMessageBranch: vi.fn().mockImplementation(() => {
+            callOrder.push('switchMessageBranch');
+            return Promise.resolve();
+          }),
+          internal_execAgentRuntime: vi.fn().mockImplementation(() => {
+            callOrder.push('internal_execAgentRuntime');
+            return Promise.resolve();
+          }),
+          isGatewayModeEnabled: vi.fn(() => false),
+        } as any);
+
+        const store = createStore({ context });
+
+        act(() => {
+          store.setState({
+            displayMessages: [{ id: 'user-1', role: 'user', content: 'Hello' }],
+            dbMessages: [{ id: 'user-1', role: 'user', content: 'Hello' }],
+          } as any);
+        });
+
+        await act(async () => {
+          await store.getState().regenerateUserMessage('user-1');
+        });
+
+        const startIdx = callOrder.indexOf('startOperation');
+        const switchIdx = callOrder.indexOf('switchMessageBranch');
+        const execIdx = callOrder.indexOf('internal_execAgentRuntime');
+        const completeIdx = callOrder.indexOf('completeOperation');
+
+        expect(startIdx).toBeLessThan(switchIdx);
+        expect(switchIdx).toBeLessThan(execIdx);
+        expect(execIdx).toBeLessThan(completeIdx);
+      });
+
+      it('should startOperation BEFORE onBeforeRegenerate await to prevent race conditions', async () => {
+        const { useChatStore } = await import('@/store/chat');
+
+        const context: ConversationContext = {
+          agentId: 'session-1',
+          topicId: 'topic-1',
+          threadId: null,
+        };
+
+        let startOperationCalledBeforeHook = false;
+
+        const onBeforeRegenerate = vi.fn().mockImplementation(async () => {
+          startOperationCalledBeforeHook = true;
+          return true;
+        });
+
+        vi.mocked(useChatStore.getState).mockReturnValue({
+          messagesMap: {},
+          operations: {},
+          operationsByMessage: {},
+          startOperation: vi.fn().mockImplementation(() => {
+            startOperationCalledBeforeHook = false;
+            return { operationId: 'op-race' };
+          }),
+          completeOperation: mockCompleteOperation,
+          failOperation: mockFailOperation,
+          switchMessageBranch: mockSwitchMessageBranch,
+          internal_execAgentRuntime: mockInternalExecAgentRuntime,
+          isGatewayModeEnabled: mockIsGatewayModeEnabled,
+        } as any);
+
+        const store = createStore({
+          context,
+          hooks: { onBeforeRegenerate } as Partial<ConversationHooks>,
+        });
+
+        act(() => {
+          store.setState({
+            displayMessages: [{ id: 'user-1', role: 'user', content: 'Hello' }],
+            dbMessages: [{ id: 'user-1', role: 'user', content: 'Hello' }],
+          } as any);
+        });
+
+        await act(async () => {
+          await store.getState().regenerateUserMessage('user-1');
+        });
+
+        expect(startOperationCalledBeforeHook).toBe(true);
+      });
+    });
+
+    describe('delAndRegenerateMessage call order', () => {
+      it('should follow: startOperation → deleteMessage → regenerate (switch+exec) → completeOperation', async () => {
+        const { useChatStore } = await import('@/store/chat');
+
+        const context: ConversationContext = {
+          agentId: 'session-1',
+          topicId: 'topic-1',
+          threadId: null,
+        };
+
+        const callOrder: string[] = [];
+
+        vi.mocked(useChatStore.getState).mockReturnValue({
+          messagesMap: {},
+          operations: {},
+          operationsByMessage: {},
+          startOperation: vi.fn().mockImplementation(() => {
+            callOrder.push('startOperation');
+            return { operationId: 'op-del-reg' };
+          }),
+          completeOperation: vi.fn().mockImplementation(() => {
+            callOrder.push('completeOperation');
+          }),
+          failOperation: mockFailOperation,
+          deleteMessage: vi.fn().mockImplementation(() => {
+            callOrder.push('deleteMessage');
+            return Promise.resolve();
+          }),
+          switchMessageBranch: vi.fn().mockImplementation(() => {
+            callOrder.push('switchMessageBranch');
+            return Promise.resolve();
+          }),
+          internal_execAgentRuntime: vi.fn().mockImplementation(() => {
+            callOrder.push('internal_execAgentRuntime');
+            return Promise.resolve();
+          }),
+          isGatewayModeEnabled: mockIsGatewayModeEnabled,
+        } as any);
+
+        const store = createStore({ context });
+
+        act(() => {
+          store.setState({
+            displayMessages: [
+              { id: 'user-1', role: 'user', content: 'Hello' },
+              { id: 'assistant-1', role: 'assistant', content: 'Hi', parentId: 'user-1' },
+            ],
+            dbMessages: [
+              { id: 'user-1', role: 'user', content: 'Hello' },
+              { id: 'assistant-1', role: 'assistant', content: 'Hi', parentId: 'user-1' },
+            ],
+          } as any);
+        });
+
+        await act(async () => {
+          await store.getState().delAndRegenerateMessage('assistant-1');
+        });
+
+        expect(callOrder[0]).toBe('startOperation');
+        expect(callOrder[1]).toBe('deleteMessage');
+
+        const deleteIdx = callOrder.indexOf('deleteMessage');
+        const switchIdx = callOrder.indexOf('switchMessageBranch');
+        const execIdx = callOrder.indexOf('internal_execAgentRuntime');
+        const completeIdx = callOrder.indexOf('completeOperation');
+
+        expect(deleteIdx).toBeLessThan(switchIdx);
+        expect(switchIdx).toBeLessThan(execIdx);
+        expect(execIdx).toBeLessThan(completeIdx);
+      });
+
+      it('should deleteMessage with assistant ID, regenerateUserMessage with parent user ID', async () => {
+        const { useChatStore } = await import('@/store/chat');
+
+        const context: ConversationContext = {
+          agentId: 'session-1',
+          topicId: 'topic-1',
+          threadId: null,
+        };
+
+        let deletedMessageId: string | undefined;
+        let regeneratedUserId: string | undefined;
+
+        vi.mocked(useChatStore.getState).mockReturnValue({
+          messagesMap: {},
+          operations: {},
+          operationsByMessage: {},
+          startOperation: vi.fn().mockReturnValue({ operationId: 'op-test' }),
+          completeOperation: mockCompleteOperation,
+          failOperation: mockFailOperation,
+          deleteMessage: vi.fn().mockImplementation((messageId: string) => {
+            deletedMessageId = messageId;
+            return Promise.resolve();
+          }),
+          switchMessageBranch: vi.fn().mockImplementation((messageId: string) => {
+            regeneratedUserId = messageId;
+            return Promise.resolve();
+          }),
+          internal_execAgentRuntime: mockInternalExecAgentRuntime,
+          isGatewayModeEnabled: mockIsGatewayModeEnabled,
+        } as any);
+
+        const store = createStore({ context });
+
+        const messages = [
+          { id: 'user-parent', role: 'user', content: 'Hello' },
+          { id: 'assistant-child', role: 'assistant', content: 'Hi', parentId: 'user-parent' },
+        ];
+
+        act(() => {
+          store.setState({
+            displayMessages: messages,
+            dbMessages: messages,
+          } as any);
+        });
+
+        await act(async () => {
+          await store.getState().delAndRegenerateMessage('assistant-child');
+        });
+
+        expect(deletedMessageId).toBe('assistant-child');
+        expect(regeneratedUserId).toBe('user-parent');
+        expect(deletedMessageId).not.toBe(regeneratedUserId);
+      });
+    });
+  });
 });
